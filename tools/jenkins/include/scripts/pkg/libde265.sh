@@ -2,9 +2,9 @@
 
 # Install libde265
 # see https://github.com/strukturag/libde265/releases
-LIBDE265_VERSION=1.1.1
+LIBDE265_VERSION=1.1.3
 LIBDE265_TAR="libde265-${LIBDE265_VERSION}.tar.gz"
-LIBDE265_SHA256=fd48a927e94ed74fc7ce8829d222b9d8599fcbfe8b6448ba66705babc56ab219
+LIBDE265_SHA256=554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
 LIBDE265_SITE="https://github.com/strukturag/libde265/releases/download/v${LIBDE265_VERSION}"
 if download_step; then
     download "$LIBDE265_SITE" "$LIBDE265_TAR" "$LIBDE265_SHA256"
@@ -24,8 +24,8 @@ if build_step && { force_build || { [ ! -s "$SDK_HOME/lib/pkgconfig/libde265.pc"
         pushd build
         cmake .. -DCMAKE_INSTALL_PREFIX="$SDK_HOME" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_C_FLAGS="$BF" -DCMAKE_CXX_FLAGS="$BF" \
               -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" -DBUILD_SHARED_LIBS=ON -DENABLE_DECODER=OFF -DENABLE_ENCODER=OFF -DENABLE_SDL=OFF
-        make -j${MKJOBS}
-        make install
+        cmake --build . -j"${MKJOBS}"
+        cmake --install .
         popd
     fi
     popd

@@ -92,17 +92,21 @@ depth; this skill is the quick map.
 
 Build (CMake, the only build system; supports Qt6):
 ```bash
-cmake -S . -B build -DNATRON_QT6=OFF          # Qt5+PySide2 (default)
-cmake -S . -B build -DNATRON_QT6=ON           # Qt6.3+PySide6+OpenGLWidgets
-cmake --build build -j
+cmake -S . -B build -G Ninja -DNATRON_QT6=OFF # Qt5+PySide2 (default); always Ninja
+cmake -S . -B build -G Ninja -DNATRON_QT6=ON  # Qt6.3+PySide6+OpenGLWidgets
+cmake --build build -j4
 ctest --test-dir build                        # unit tests (or -DNATRON_BUILD_TESTS=OFF)
 ```
 Natron, its CI and the release scripts in ``tools/jenkins`` build with CMake (see ``INSTALL_*.md``).
 
 Code style (enforced by ``.git-hooks/pre-commit``):
 ```bash
-astyle -p -H -f -j -z2 -c -k3 -U -A8 -n path/to/File.cpp && git add path/to/File.cpp
+.git-hooks/pre-commit --fix path/to/File.cpp && git add path/to/File.cpp   # astyle, keeps the *_DIAG_* warning names
 ```
+The hook (and the Linux CI job) also requires normalized ``SIGNAL()``/``SLOT()`` strings:
+``python3 tools/normalize/normalize.py --modify path/to/File.cpp`` (the Qt 5 rules, or Qt 6's with ``--qt=6``;
+standard Python 3.8+; the C++ ``normalize`` built with the tests is its reference). ``--fix`` runs it after astyle,
+whose ``-p`` pads the commas in the strings.
 
 Docs (Sphinx; sources in ``Documentation/source``):
 ```bash

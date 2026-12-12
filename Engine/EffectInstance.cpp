@@ -45,6 +45,8 @@
 #include <QtConcurrentMap> // QtConcurrent
 #include <QtConcurrentRun> // QtConcurrent
 
+#include <ofxNatron.h>
+
 #include "Global/QtCompat.h"
 
 #include "Engine/AbortableRenderInfo.h"
@@ -63,6 +65,7 @@
 #include "Engine/OfxOverlayInteract.h"
 #include "Engine/OfxImageEffectInstance.h"
 #include "Engine/GPUContextPool.h"
+#include "Engine/GPURender.h"
 #include "Engine/GraphDepthGuard.h"
 #include "Engine/OutputSchedulerThread.h"
 #include "Engine/PluginMemory.h"
@@ -127,6 +130,12 @@ EffectInstance::lock(const ImagePtr & entry)
     NodePtr n = _node.lock();
 
     n->lock(entry);
+}
+
+GPUSupport
+EffectInstance::supportsGPURender(GPUApi /*api*/) const
+{
+    return GPUSupport::None;
 }
 
 bool
@@ -367,7 +376,10 @@ EffectInstance::invalidateParallelRenderArgsTLS()
     assert( !tls->frameArgs.empty() );
     const ParallelRenderArgsPtr& back = tls->frameArgs.back();
     for (NodesList::iterator it = back->rotoPaintNodes.begin(); it != back->rotoPaintNodes.end(); ++it) {
-        (*it)->getEffectInstance()->invalidateParallelRenderArgsTLS();
+        // a RotoPaint tree node destroyed during the render keeps these arguments on its effect, which is going away
+        if (EffectInstancePtr rotoPaintEffect = (*it)->getEffectInstance()) {
+            rotoPaintEffect->invalidateParallelRenderArgsTLS();
+        }
     }
     tls->frameArgs.pop_back();
 }
@@ -749,8 +761,12 @@ EffectInstance::getImage(int inputNb,
                          const StorageModeEnum returnStorage,
                          const ImageBitDepthEnum* /*textureDepth*/, // < ignore requested texture depth because internally we use 32bit fp textures, so we offer the highest possible quality anyway.
                          RectI* roiPixel,
-                         Transform::Matrix3x3Ptr* transform)
+                         Transform::Matrix3x3Ptr* transform,
+                         int* transformEdges)
 {
+    if (transformEdges) {
+        *transformEdges = 0;
+    }
     if (time != time) {
         // time is NaN
         return ImagePtr();
@@ -770,6 +786,9 @@ EffectInstance::getImage(int inputNb,
                 inputEffect = foundRedirection->second.newInputEffect->getInput(foundRedirection->second.newInputNbToFetchFrom);
                 if (transform) {
                     *transform = foundRedirection->second.cat;
+                }
+                if (transformEdges) {
+                    *transformEdges = foundRedirection->second.transformEdges;
                 }
             }
         }
@@ -939,12 +958,10 @@ EffectInstance::getImage(int inputNb,
             ///RoI is in canonical coordinates since the results of getRegionsOfInterest is in canonical coords.
             roi = found->second;
         } else {
-            ///Oops, we didn't find the roi in the thread-storage... use  the RoD instead...
-            if (inputEffect && !isAnalysisPass) {
-                qDebug() << QThread::currentThread() << getScriptName_mt_safe().c_str() << "[Bug] RoI not found in TLS...falling back on RoD when calling getImage() on" <<
-                    inputEffect->getScriptName_mt_safe().c_str();
-            }
-
+            // No RoI for this input: use its RoD. This is expected, not a bug (#2570): outside the render action
+            // (instanceChanged, an analysis, a thread of the plug-in) there is no RoI, and in the render action a
+            // plug-in may fetch an input at a frame or a region that it did not ask for (getFramesNeeded,
+            // getRegionsOfInterest: an empty region removes the input from the map).
 
             //We are either in analysis or in an unknown thread
             //do not set identity flags, request for RoI the full RoD of the input
@@ -1056,7 +1073,8 @@ EffectInstance::getImage(int inputNb,
             return ImagePtr();
         }
 
-        if ( inputImg && inputImagesThreadLocal.empty() ) {
+        // no thread-local storage on a thread that Natron doesn't know (see below, #2520)
+        if ( tls && inputImg && inputImagesThreadLocal.empty() ) {
             ///If the effect is analysis (e.g: Tracker) there's no input images in the thread-local storage, hence add it
             tls->currentRenderArgs.inputImages[inputNb].push_back(inputImg);
         }
@@ -1172,7 +1190,9 @@ EffectInstance::getImage(int inputNb,
 
 #endif
 
-    if ( inputImagesThreadLocal.empty() ) {
+    // no thread-local storage on a thread that Natron doesn't know (one of the plug-in's own), which got made-up
+    // arguments above: dereferencing it crashed (#2520)
+    if ( tls && inputImagesThreadLocal.empty() ) {
         ///If the effect is analysis (e.g: Tracker) there's no input images in the thread-local storage, hence add it
         tls->currentRenderArgs.inputImages[inputNb].push_back(inputImg);
     }
@@ -1605,12 +1625,16 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
             bool convertible = (imgComps.isColorPlane() && components.isColorPlane()) || (imgComps == components);
             if ( (imgMMlevel == mipmapLevel) && convertible &&
                  ( getSizeOfForBitDepth(imgDepth) >= getSizeOfForBitDepth(bitdepth) ) /* && imgComps == components && imgDepth == bitdepth*/ ) {
-                ///We found  a matching image
-
-                *image = *it;
-                break;
+                ///We found  a matching image (the first one): the finer images are still looked at, for the pixels
+                ///that it lacks
+                if (!*image) {
+                    *image = *it;
+                }
             } else {
-                if ( (*it)->getStorageMode() != eStorageModeRAM || (imgMMlevel >= mipmapLevel) || !convertible ||
+                // A finer image in RAM (the node cache) or on disk (the cache of the DiskCache node) is downscaled.
+                // (OpenGL renders are not cached: they are read back into RAM images that are not cached.)
+                const StorageModeEnum imgStorage = (*it)->getStorageMode();
+                if ( ( (imgStorage != eStorageModeRAM) && (imgStorage != eStorageModeDisk) ) || (imgMMlevel >= mipmapLevel) || !convertible ||
                      ( getSizeOfForBitDepth(imgDepth) < getSizeOfForBitDepth(bitdepth) ) ) {
                     ///Either smaller resolution or not enough components or bit-depth is not as deep, don't use the image
                     continue;
@@ -1629,6 +1653,57 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
             }
         } //end for
 
+        // Downscales into dst (at mipmapLevel) the part of the finer image src that covers dst
+        auto downscaleFiner = [&](const ImagePtr & src, const ImagePtr & dst, const RectD & rod) {
+            /*
+               Since the RoDs of the 2 mipmaplevels are different, their bounds do not match exactly as po2
+               To determine which portion we downscale, we downscale the initial image bounds to the mipmap level
+               of the downscale image, clip it against the bounds of the downscale image, re-upscale it to the
+               original mipmap level and ensure that it lies into the original image bounds
+             */
+            const RectI srcBounds = src->getBounds();
+            const int downscaleLevels = dst->getMipmapLevel() - src->getMipmapLevel();
+            RectI dstRoi = srcBounds.downscalePowerOfTwoSmallestEnclosing(downscaleLevels);
+            dstRoi.clipIfOverlaps( dst->getBounds() );
+            dstRoi = dstRoi.upscalePowerOfTwo(downscaleLevels);
+            dstRoi.clipIfOverlaps(srcBounds);
+
+            if (srcBounds.area() > 1) {
+                src->downscaleMipmap( rod, dstRoi, src->getMipmapLevel(), dst->getMipmapLevel(), src->usesBitMap(), dst.get() );
+            } else {
+                dst->pasteFrom(*src, srcBounds);
+            }
+        };
+
+        if ( *image && imageToConvert && ( imageToConvert->getComponents() == (*image)->getComponents() ) &&
+             ( imageToConvert->getBitDepth() == (*image)->getBitDepth() ) && !(*image)->isComplete() ) {
+            // The image at the requested level lacks pixels that a finer image may have: when another render of the
+            // same frame is still downscaling it (e.g. after a zoom, the render of the zoom and a refresh), when its
+            // render was aborted, or when it was rendered over another region. The part of the finer image above the
+            // pixels it lacks is downscaled into a temporary image, and only the pixels that the temporary image has
+            // and that this image lacks (neither rendered nor being rendered) are copied into it and marked rendered.
+            std::list<RectI> rest;
+            (*image)->getRestToRender( (*image)->getBounds(), rest );
+            RectI missing;
+            for (std::list<RectI>::const_iterator r = rest.begin(); r != rest.end(); ++r) {
+                missing.merge(*r);
+            }
+            // only the part that the finer image covers (none: the node renders the missing pixels)
+            missing = missing.intersect( imageToConvert->getBounds().downscalePowerOfTwoSmallestEnclosing(
+                                             mipmapLevel - imageToConvert->getMipmapLevel() ) );
+            if ( !missing.isNull() ) {
+                imageToConvert->allocateMemory();
+                (*image)->allocateMemory();
+                const RectD rod = rodParam ? *rodParam : imageToConvert->getRoD();
+                ImagePtr tmp = std::make_shared<Image>( (*image)->getComponents(), rod, missing, mipmapLevel,
+                                                        (*image)->getPixelAspectRatio(), (*image)->getBitDepth(),
+                                                        (*image)->getPremultiplication(), (*image)->getFieldingOrder(),
+                                                        true ); // useBitmap
+                downscaleFiner(imageToConvert, tmp, rod);
+                (*image)->fillUnrenderedFrom(*tmp, missing);
+            }
+        }
+
         if (imageToConvert && !*image) {
             ///Ensure the image is allocated
             (imageToConvert)->allocateMemory();
@@ -1638,9 +1713,6 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
                 ImageParamsPtr oldParams = imageToConvert->getParams();
 
                 assert(imageToConvert->getMipmapLevel() < mipmapLevel);
-
-                //This is the bounds of the upscaled image
-                RectI imgToConvertBounds = imageToConvert->getBounds();
 
                 //The rodParam might be different of oldParams->getRoD() simply because the RoD is dependent on the mipmap level
                 const RectD & rod = rodParam ? *rodParam : oldParams->getRoD();
@@ -1660,7 +1732,9 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
                                                                                oldParams->getBitDepth(),
                                                                                oldParams->getPremultiplication(),
                                                                                oldParams->getFieldingOrder(),
-                                                                               eStorageModeRAM);
+                                                                               // in the same cache as the finer image, where the
+                                                                               // next lookup of this node finds it
+                                                                               imageToConvert->getStorageMode() );
 
 
 
@@ -1671,27 +1745,7 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
                 }
 
 
-                /*
-                   Since the RoDs of the 2 mipmaplevels are different, their bounds do not match exactly as po2
-                   To determine which portion we downscale, we downscale the initial image bounds to the mipmap level
-                   of the downscale image, clip it against the bounds of the downscale image, re-upscale it to the
-                   original mipmap level and ensure that it lies into the original image bounds
-                 */
-                int downscaleLevels = img->getMipmapLevel() - imageToConvert->getMipmapLevel();
-                RectI dstRoi = imgToConvertBounds.downscalePowerOfTwoSmallestEnclosing(downscaleLevels);
-                dstRoi.clipIfOverlaps(downscaledBounds);
-                dstRoi = dstRoi.upscalePowerOfTwo(downscaleLevels);
-                dstRoi.clipIfOverlaps(imgToConvertBounds);
-
-                if (imgToConvertBounds.area() > 1) {
-                    imageToConvert->downscaleMipmap( rod,
-                                                     dstRoi,
-                                                     imageToConvert->getMipmapLevel(), img->getMipmapLevel(),
-                                                     imageToConvert->usesBitMap(),
-                                                     img.get() );
-                } else {
-                    img->pasteFrom(*imageToConvert, imgToConvertBounds);
-                }
+                downscaleFiner(imageToConvert, img, rod);
 
                 imageToConvert = img;
             }
@@ -1734,12 +1788,15 @@ EffectInstance::tryConcatenateTransforms(double time,
     Transform::Matrix3x3 thisNodeTransform;
     EffectInstancePtr inputToTransform;
     bool getTransformSucceeded = false;
+    int thisNodeEdges = kNatronOfxImageEffectPropTransformEdgesNone; // this effect's own edge handling, as a transform
 
-    if (canTransform) {
+    if (canTransform || canApplyTransform) {
         /*
-         * If getting the transform does not succeed, then this effect is treated as any other ones.
+         * If getting the transform does not succeed, then this effect is treated as any other ones. An effect that
+         * only applies transforms (canApplyTransform: a masked Transform or CornerPin of openfx-supportext) isn't
+         * folded itself; its transform action gives its own edge handling (#2564).
          */
-        StatusEnum stat = getTransform_public(time, scale, draftRender, view, &inputToTransform, &thisNodeTransform);
+        StatusEnum stat = getTransform_public(time, scale, draftRender, view, &inputToTransform, &thisNodeTransform, &thisNodeEdges);
         if (stat == eStatusOK) {
             getTransformSucceeded = true;
         }
@@ -1784,9 +1841,16 @@ EffectInstance::tryConcatenateTransforms(double time,
                 } else if (inputCanTransform) {
                     Transform::Matrix3x3 m;
                     inputToTransform.reset();
-                    StatusEnum stat = input->getTransform_public(time, scale, draftRender, view, &inputToTransform, &m);
+                    int edges = 0;
+                    StatusEnum stat = input->getTransform_public(time, scale, draftRender, view, &inputToTransform, &m, &edges);
                     if (stat == eStatusOK) {
                         matricesByOrder.push_back(m);
+                        // the folded edge handling: the value of the node closest to the source that isn't 0 (none,
+                        // which the fold skips), as kNatronOfxImageEffectPropTransformEdges says (ofxNatron.h); this
+                        // loop walks upstream, so the last such value wins
+                        if (edges != 0) {
+                            im.transformEdges = edges;
+                        }
                         if (inputToTransform) {
                             im.newInputNbToFetchFrom = input->getInputNumber( inputToTransform.get() );
                             im.newInputEffect = input;
@@ -1819,6 +1883,14 @@ EffectInstance::tryConcatenateTransforms(double time,
                     *im.cat = Transform::matMul(*im.cat, *it2);
                     ++it2;
                 }
+                // a folded value other than 0 replaces this effect's own edge handling (0 there: neither Black Outside
+                // nor Extend Edges, its edge pixels repeat), which its transform action gives. An effect that only
+                // applies transforms (a masked Transform) is folded into whether or not that action succeeds: if it
+                // fails (a blur, no inverse), its edge handling isn't known and counts as repeating
+                const bool ownEdgesRepeat = getTransformSucceeded ?
+                                            (thisNodeEdges != kNatronOfxImageEffectPropTransformEdgesBlackOutside) : !canTransform;
+                im.repeatsEdges = (im.transformEdges == kNatronOfxImageEffectPropTransformEdgesExtend) ||
+                                  ( (im.transformEdges == kNatronOfxImageEffectPropTransformEdgesNone) && ownEdgesRepeat );
 
                 inputTransforms->insert( std::make_pair(*it, im) );
             }
@@ -1897,10 +1969,120 @@ EffectInstance::allocateImagePlane(const ImageKey & key,
 } // EffectInstance::allocateImagePlane
 
 void
+EffectInstance::clampRoIToSourceEdges(const EffectInstancePtr& source,
+                                      double time,
+                                      const RenderScale & scale,
+                                      ViewIdx view,
+                                      RectD* roi)
+{
+    if ( !source || roi->isNull() ) {
+        return; // a null RoI needs no pixels
+    }
+    // A render repeating the edges reads the source's edge pixels where the RoI misses the source's RoD or reaches into
+    // its edge strip, and the intersection with the RoD alone would give no pixels, or too few, there.
+    RectD srcRoD;
+    if ( (source->getRegionOfDefinition_public(source->getRenderHash(), time, scale, view, &srcRoD, nullptr) == eStatusFailed) ||
+         srcRoD.isNull() ) {
+        return;
+    }
+    // The strip is 2 source pixels thick on each axis, as openfx-supportext's own clamp (ofxsTransformRoIToNearestEdge),
+    // which this one replaces on Natron: there, a field line (2 canonical rows) on a fielded render, and a whole source
+    // pixel in x wherever the RoD's edge is, without relying on the host rounding the RoI outward. Natron renders
+    // frames only (kOfxImageFieldNone), where these 2 rows hold an edge line of each field of a fielded source.
+    const auto scalePt = scale.toOfxPointD();
+    const double stripX = 2. * source->getAspectRatio(-1) / scalePt.x; // in canonical coordinates
+    const double stripY = 2. / scalePt.y;
+    clampRoIToRoDEdges(srcRoD, stripX, stripY, roi);
+}
+
+void
+EffectInstance::clampRoIToRoDEdges(const RectD& srcRoD,
+                                   double stripX,
+                                   double stripY,
+                                   RectD* roi)
+{
+    // openfx-supportext's ofxsTransformRoIToNearestEdge, on each side. The low side of an axis, [lo, hi] the RoI and
+    // [e1, e2] the RoD along it: where the RoI's near end is before the edge plus the strip (clipped to the RoD), the
+    // RoI gets that strip added. An RoI that misses the RoD on that side, or only touches it, starts at the edge; one
+    // that reaches beyond the edge keeps its near end (the host clips it). A larger RoI starts no later, so it gets the
+    // strip too, and never gives fewer pixels once clipped to the RoD. The high side is the low side of -x.
+    const auto low = [](double e1, double e2, double size, double* lo, double* hi) {
+        const double strip = (std::min)(e1 + size, e2);
+        if (*lo < strip) {
+            *lo = (*hi <= e1) ? e1 : (std::min)(*lo, e1);
+            *hi = (std::max)(*hi, strip);
+        }
+    };
+    const auto high = [&low](double e1, double e2, double size, double* lo, double* hi) {
+        double l = -*hi, h = -*lo;
+        low(-e2, -e1, size, &l, &h);
+        *lo = -h;
+        *hi = -l;
+    };
+    low(srcRoD.x1, srcRoD.x2, stripX, &roi->x1, &roi->x2);
+    high(srcRoD.x1, srcRoD.x2, stripX, &roi->x1, &roi->x2);
+    low(srcRoD.y1, srcRoD.y2, stripY, &roi->y1, &roi->y2);
+    high(srcRoD.y1, srcRoD.y2, stripY, &roi->y1, &roi->y2);
+}
+
+int
+EffectInstance::getOwnTransformRepeatedEdgesInput(double time,
+                                                  const RenderScale & scale,
+                                                  ViewIdx view)
+{
+    // an effect that can transform, or that only applies transforms on some of its inputs (tryConcatenateTransforms())
+    const bool canTransform = getNode()->getCurrentCanTransform();
+    std::list<int> inputsHoldingTransform;
+    if ( !canTransform && !getInputsHoldingTransform(&inputsHoldingTransform) ) {
+        return -1;
+    }
+    EffectInstancePtr inputToTransform;
+    Transform::Matrix3x3 transform;
+    int edges = kNatronOfxImageEffectPropTransformEdgesNone;
+    const bool succeeded = (getTransform_public(time, scale, /*draftRender=*/false, view, &inputToTransform, &transform, &edges) == eStatusOK) &&
+                           inputToTransform;
+    if ( succeeded && (edges == kNatronOfxImageEffectPropTransformEdgesBlackOutside) ) {
+        return -1;
+    }
+    if (canTransform) {
+        return succeeded ? getInputNumber( inputToTransform.get() ) : -1;
+    }
+    // an effect that only applies transforms: the input of its transform action, or if that action fails (its edge
+    // handling isn't known, and counts as repeating) its first input that holds transforms
+    if (succeeded) {
+        const int input = getInputNumber( inputToTransform.get() );
+
+        return ( std::find(inputsHoldingTransform.begin(), inputsHoldingTransform.end(), input) != inputsHoldingTransform.end() ) ? input : -1;
+    }
+
+    return inputsHoldingTransform.empty() ? -1 : inputsHoldingTransform.front();
+}
+
+void
+EffectInstance::clampOwnTransformInputRoI(int ownInput,
+                                          const InputMatrixMapPtr& foldedTransforms,
+                                          double time,
+                                          const RenderScale & scale,
+                                          ViewIdx view,
+                                          RoIMap* inputsRoi)
+{
+    if ( (ownInput < 0) || ( foldedTransforms && foldedTransforms->count(ownInput) ) ) {
+        return;
+    }
+    const EffectInstancePtr input = getInput(ownInput);
+    const RoIMap::iterator foundRoI = input ? inputsRoi->find(input) : inputsRoi->end();
+    if ( foundRoI != inputsRoi->end() ) {
+        clampRoIToSourceEdges(input, time, scale, view, &foundRoI->second);
+    }
+}
+
+void
 EffectInstance::transformInputRois(const EffectInstance* self,
                                    const InputMatrixMapPtr & inputTransforms,
                                    double par,
                                    const RenderScale & scale,
+                                   double time,
+                                   ViewIdx view,
                                    RoIMap* inputsRoi,
                                    std::map<int, EffectInstancePtr>* reroutesMap)
 {
@@ -1936,9 +2118,26 @@ EffectInstance::transformInputRois(const EffectInstance* self,
         invertTransform = Transform::matMul(Transform::matMul(pixelToCanonical, invertTransform), canonicalToPixel);
         Transform::transformRegionFromRoD(foundRoI->second, invertTransform, transformedRenderWindow);
 
+        const EffectInstancePtr source = it->second.newInputEffect->getInput(it->second.newInputNbToFetchFrom);
+        if ( it->second.repeatsEdges && source && !foundRoI->second.isNull() ) {
+            // the receiver repeats the edges of the source: here in the request pass, so that the source, and its own
+            // inputs through its RoI, are requested and rendered for the strip. A null RoI needs no pixels (its mapped
+            // box need not be null)
+            clampRoIToSourceEdges(source, time, scale, view, &transformedRenderWindow);
+        }
+
         //Replace the original RoI by the transformed RoI
         inputsRoi->erase(foundRoI);
-        inputsRoi->insert( std::make_pair(it->second.newInputEffect->getInput(it->second.newInputNbToFetchFrom), transformedRenderWindow) );
+        // the source may already have a RoI (another input of this effect is the same node, e.g. a mask): merge
+        std::pair<RoIMap::iterator, bool> inserted = inputsRoi->insert( std::make_pair(source, transformedRenderWindow) );
+        if ( !inserted.second && !transformedRenderWindow.isNull() ) {
+            RectD& existing = inserted.first->second;
+            if ( existing.isNull() ) {
+                existing = transformedRenderWindow;
+            } else {
+                existing.merge(transformedRenderWindow);
+            }
+        }
         reroutesMap->insert( std::make_pair(it->first, it->second.newInputEffect) );
     }
 }
@@ -1962,7 +2161,10 @@ EffectInstance::renderInputImagesForRoI(const FrameViewRequest* request,
                                         RoIMap* inputsRoi)
 {
     if (!request) {
+        // without a request pass (an analysis render, such as the tracker's), the RoIs come from here
         getRegionsOfInterest_public(time, renderMappedScale, rod, canonicalRenderWindow, view, inputsRoi);
+        clampOwnTransformInputRoI(getOwnTransformRepeatedEdgesInput(time, renderMappedScale, view),
+                                  useTransforms ? inputTransforms : InputMatrixMapPtr(), time, renderMappedScale, view, inputsRoi);
     }
 #ifdef DEBUG
     if ( !inputsRoi->empty() && framesNeeded.empty() && !isReader() && !isRotoPaintNode() ) {
@@ -2369,10 +2571,17 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
 
                 return eRenderingFunctorRetOK;
             } else {
-                assert( identityPlanes.size() == planes.planes.size() );
-
-                std::map<ImagePlaneDesc, ImagePtr>::iterator idIt = identityPlanes.begin();
-                for (std::map<ImagePlaneDesc, EffectInstance::PlaneToRender>::iterator it = planes.planes.begin(); it != planes.planes.end(); ++it, ++idIt) {
+                for (std::map<ImagePlaneDesc, EffectInstance::PlaneToRender>::iterator it = planes.planes.begin(); it != planes.planes.end(); ++it) {
+                    // the image of the same plane (the identity input may lack some of the planes asked; both maps
+                    // are keyed by plane, and a colour plane is a colour plane whatever its components)
+                    std::map<ImagePlaneDesc, ImagePtr>::iterator idIt = identityPlanes.find(it->first);
+                    if ( idIt == identityPlanes.end() ) {
+                        it->second.renderMappedImage->fillZero(renderMappedRectToRender);
+                        if ( frameArgs->stats && frameArgs->stats->isInDepthProfilingEnabled() ) {
+                            frameArgs->stats->addRenderInfosForNode( _publicInterface->getNode(),  tls->currentRenderArgs.identityInput->getNode(), it->first.getChannelsLabel(), renderMappedRectToRender, timeRecorder->getTimeSinceCreation() );
+                        }
+                        continue;
+                    }
                     if ( renderFullScaleThenDownscale && ( idIt->second->getMipmapLevel() > it->second.fullscaleImage->getMipmapLevel() ) ) {
                         if ( !idIt->second->getBounds().contains(renderMappedRectToRender) ) {
                             ///Fill the RoI with 0's as the identity input image might have bounds contained into the RoI
@@ -2523,8 +2732,8 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                     // An image the plug-in fetched could not be rendered because the graph is too
                     // deep: the result is wrong, don't mark it as rendered in the cache.
                     st = eStatusFailed;
-                } else if ( planes.useOpenGL && tls->currentRenderArgs.openGLInputTextureFailed ) {
-                    // An input could not be loaded into a texture (#1945). The plug-in should have returned
+                } else if ( planes.useGPU && tls->currentRenderArgs.openGLInputTextureFailed ) {
+                    // An input could not be given to the GPU API (OpenGL: a texture, #1945; the buffer APIs: GPURenderSession::failed()). The plug-in should have returned
                     // kOfxStatErrMemory ("The plug-in should abort the GL render and return kOfxStatErrMemory,
                     // after which the host can decide to retry the operation with CPU based processing",
                     // ofxGPURender.h, clipLoadTexture), but it may have rendered without that input (e.g. a
@@ -2665,10 +2874,11 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                     /*
                      * BitDepth/Components conversion required as well as downscaling, do conversion to a tmp buffer
                      */
+                    // full-scale pixels (renderMappedRectToRender), so mipmap level 0: downscaleMipmap() uses it
                     ImagePtr tmp = std::make_shared<Image>(it->second.fullscaleImage->getComponents(),
                                                              it->second.tmpImage->getRoD(),
                                                              renderMappedRectToRender,
-                                                             mipmapLevel,
+                                                             0,
                                                              it->second.tmpImage->getPixelAspectRatio(),
                                                              it->second.fullscaleImage->getBitDepth(),
                                                              it->second.fullscaleImage->getPremultiplication(),
@@ -3581,12 +3791,19 @@ EffectInstance::getTransform_public(double time,
                                     bool draftRender,
                                     ViewIdx view,
                                     EffectInstancePtr* inputToTransform,
-                                    Transform::Matrix3x3* transform)
+                                    Transform::Matrix3x3* transform,
+                                    int* transformEdges)
 {
     RECURSIVE_ACTION();
     //assert( getNode()->getCurrentCanTransform() ); // called in every case for overlays
 
-    return getTransform(time, renderScale, draftRender, view, inputToTransform, transform);
+    int edges = 0;
+    const StatusEnum stat = getTransform(time, renderScale, draftRender, view, inputToTransform, transform, &edges);
+    if (transformEdges) {
+        *transformEdges = (stat == eStatusOK) ? edges : 0;
+    }
+
+    return stat;
 }
 
 // Whether the writer is rendered by a render that is not its own render to disk (its Render button,
@@ -3829,7 +4046,9 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
 
         if ( getNode()->isNodeDisabled() ) {
             NodePtr preferredInput = getNode()->getPreferredInputNode();
-            if (!preferredInput) {
+            // no input, or one destroyed during the render (Node::destroyNode() on the main thread)
+            EffectInstancePtr preferredEffect = preferredInput ? preferredInput->getEffectInstance() : EffectInstancePtr();
+            if (!preferredEffect) {
                 // the output is black (see isIdentity_public()): an empty RoD, not a failure (#1602)
                 rod->clear();
                 if (isProjectFormat) {
@@ -3839,7 +4058,7 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
                 return eStatusOK;
             }
 
-            return preferredInput->getEffectInstance()->getRegionOfDefinition_public(preferredInput->getEffectInstance()->getRenderHash(), time, scale, view, rod, isProjectFormat);
+            return preferredEffect->getRegionOfDefinition_public(preferredEffect->getRenderHash(), time, scale, view, rod, isProjectFormat);
         }
 
         StatusEnum ret;
@@ -3966,7 +4185,10 @@ EffectInstance::getFrameRange_public(U64 hash,
         }
         NON_RECURSIVE_ACTION();
         getFrameRange(first, last);
-        _imp->actionsCache->setTimeDomainResult(hash, *first, *last);
+        // before the plug-in instance is set up, getFrameRange() gives the default frame range, not the effect's (#2439)
+        if ( isEffectCreated() ) {
+            _imp->actionsCache->setTimeDomainResult(hash, *first, *last);
+        }
     }
 }
 
@@ -4714,6 +4936,20 @@ EffectInstance::getThreadLocalRenderedPlanes(std::map<ImagePlaneDesc, EffectInst
 }
 
 bool
+EffectInstance::getThreadLocalPlaneBeingRendered(ImagePlaneDesc* planeBeingRendered) const
+{
+    EffectTLSDataPtr tls = _imp->getTLSData();
+
+    if (tls && tls->currentRenderArgs.validArgs) {
+        *planeBeingRendered = tls->currentRenderArgs.outputPlaneBeingRendered;
+
+        return true;
+    }
+
+    return false;
+}
+
+bool
 EffectInstance::getThreadLocalNeededComponents(ComponentsNeededMapPtr* neededComps) const
 {
     EffectTLSDataPtr tls = _imp->getTLSData();
@@ -4731,11 +4967,20 @@ EffectInstance::getThreadLocalNeededComponents(ComponentsNeededMapPtr* neededCom
 void
 EffectInstance::updateThreadLocalRenderTime(double time)
 {
-    if ( QThread::currentThread() != qApp->thread() ) {
-        EffectTLSDataPtr tls = _imp->getTLSData();
-        if (tls && tls->currentRenderArgs.validArgs) {
-            tls->currentRenderArgs.time = time;
-        }
+    EffectTLSDataPtr tls = _imp->getTLSData();
+
+    // Only the render args of an instance changed action of this node: those that onKnobValueChanged_public() sets,
+    // an analysis whose tree root is this node (outside a render, whose args are currentRenderArgs). The values
+    // without a time (getValue()) are read at their time (getCurrentTime()): they follow the timeline, as after the
+    // action. Only this node's move: the nodes upstream, whose render args are set when the action first reads an
+    // input (eTreeSetupWhenUsed), get the action's time, which doesn't matter since the action passes a time to read
+    // them. Other render args (a render, a viewer's) keep their time.
+    if ( !tls || tls->currentRenderArgs.validArgs || tls->frameArgs.empty() ) {
+        return;
+    }
+    const ParallelRenderArgsPtr& args = tls->frameArgs.back();
+    if ( args->isAnalysis && (args->treeRoot == getNode()) ) {
+        args->time = time;
     }
 }
 
@@ -5047,6 +5292,10 @@ EffectInstancePtr
 EffectInstance::getNearestNonDisabled() const
 {
     EffectInstancePtr effect = getNode()->getEffectInstance();
+    if (!effect) {
+        // the node was destroyed during the render (Node::destroyNode() on the main thread)
+        return EffectInstancePtr();
+    }
     std::set<const EffectInstance*> visited; // against a broken graph with a cycle
 
     while ( effect->getNode()->isNodeDisabled() && visited.insert( effect.get() ).second ) {
@@ -5486,7 +5735,7 @@ EffectInstance::getDefaultMetadata(NodeMetadata &metadata)
     // but the masks (the General context, #2471). The spec's General default covers RGBA and Alpha only ("RGBA if any
     // of the inputs is RGBA", "otherwise A if the effect has any inputs", ofxClipPreferences.rst); Alpha and colour
     // make RGBA as in HostSupport's default clip preferences and the Support library's
-    // getDefaultOutputClipComponents(), which count the masks too. Natron doesn't use HostSupport's
+    // getDefaultOutputClipComponents(), which leave the masks out too. Natron doesn't use HostSupport's
     // setDefaultClipPreferences().
     const std::vector<int> tiedInputs = getInputsWithOutputComponents();
     int tiedComponents = 0;
@@ -5960,6 +6209,12 @@ EffectInstance::Implementation::checkMetadata(NodeMetadata &md)
 
         ++nbConnectedInputs;
 
+        // the metadata PARs of the inputs are all the output's (getDefaultMetadata()): the PAR of the connected
+        // node tells whether the image is relabelled (a Reformat resamples it, see PixelAspectReformat)
+        if ( !supportsMultipleClipPARs && (inputs[i]->getAspectRatio(-1) != outputPAR) ) {
+            mustWarnPAR = true;
+        }
+
         const double fps = inputs[i]->getFrameRate();
 
 
@@ -6013,7 +6268,9 @@ EffectInstance::Implementation::checkMetadata(NodeMetadata &md)
         warnings[Node::eStreamWarningFrameRate] = QString();
     }
 
-    if (mustWarnPAR && nbConnectedInputs > 1) {
+    // the OpenFX effects only, as the check of their connections (PixelAspectReformat::getMismatch()): a Group or a
+    // RotoPaint gives its inputs to nodes inside it, which handle their PARs
+    if ( mustWarnPAR && (nbConnectedInputs > 1) && _publicInterface->isOpenFX() ) {
         QString parWarnings = tr("One or multiple input have a pixel aspect ratio different of the output. It is not "
                                  "handled correctly by this node and may yield unwanted results. Please adjust the "
                                  "pixel aspect ratios of the inputs so that they match by using a Reformat node.");

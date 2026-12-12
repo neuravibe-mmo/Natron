@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs INSIDE a macOS tart VM (cirruslabs image, user "admin" with passwordless sudo).
-# Installs the Natron MacPorts SDK (same procedure as INSTALL_MACOS.md) and builds Natron.
+# Installs the Natron MacPorts SDK (same procedure as INSTALL_MACOS.md); its build step runs
+# build-dmg.sh, which builds Natron.
 # Driven from the host by natron-sdk.sh (image) and natron-build.sh (builds).
 #
 # Expects (synced from the host by tart-common.sh):
@@ -42,7 +43,7 @@ BUNDLE_ONLY_REBUILD=${BUNDLE_ONLY_REBUILD:-0}
 # tools/jenkins/macos-release.sh. The SDK image runs that macOS itself, with the Command Line
 # Tools and their macOS 14 SDK, so MacPorts' binary archives (built for the macOS they were made
 # on) can be used. Every port (their dylibs are bundled), OSMesa/LLVM and Natron itself are built
-# for it (step_build sets NATRON_MACOS_MIN, see tools/jenkins/common.sh).
+# for it (step_build passes it to build-dmg.sh as NATRON_MACOS_MIN, see tools/jenkins/common.sh).
 # shellcheck source=../jenkins/macos-release.sh
 . "$NATRON/tools/jenkins/macos-release.sh"
 macos_target=$NATRON_MACOS_RELEASE_MIN
@@ -54,6 +55,11 @@ if   [ "$os_major" -ge 25 ]; then clang_version=22
 elif [ "$os_major" -ge 24 ]; then clang_version=18
 elif [ "$os_major" -gt 10 ]; then clang_version=17
 else                              clang_version=11; fi
+
+# Downloads retry transient network errors (a DNS failure, a reset connection, an HTTP 5xx).
+# --retry-all-errors needs curl 7.71 (macOS 12 and later); output goes to files (-o), which curl
+# truncates before a retry, never to a pipe, where a retry would append a second copy.
+CURL_RETRY=(--retry 5 --retry-delay 10 --retry-all-errors)
 
 # Internet access through the SOCKS proxy provided by the host's SSH connection, if any
 # (curl, git, MacPorts and osmesa-install all honor ALL_PROXY; sudo needs it passed explicitly).
@@ -300,8 +306,8 @@ step_macports() {
     esac
     pkg=MacPorts-${MACPORTS_VERSION}-${mac_major}-${name}.pkg
     dl=$(mktemp -d /tmp/macports-dl.XXXX)
-    curl -fsSL -o "$dl/$pkg" "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/$pkg"
-    curl -fsSL -o "$dl/chk.txt" "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/MacPorts-${MACPORTS_VERSION}.chk.txt"
+    curl -fsSL "${CURL_RETRY[@]}" -o "$dl/$pkg" "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/$pkg"
+    curl -fsSL "${CURL_RETRY[@]}" -o "$dl/chk.txt" "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/MacPorts-${MACPORTS_VERSION}.chk.txt"
     # (chk.txt has whole "SHA2-256(<file>)= <sum>" lines; an empty sum would match a line's prefix)
     sum=$(shasum -a 256 "$dl/$pkg" | cut -d' ' -f1)
     [ -n "$sum" ] && grep -qxF "SHA2-256($pkg)= $sum" "$dl/chk.txt" ||
@@ -491,7 +497,6 @@ step_libs() {
     $PORT install librsvg -quartz
     $PORT install poppler librevenge libcdr-0.1 sox libzip
     sudo sed -i '' -e 's/Zstd::Zstd/zstd/' /opt/local/lib/pkgconfig/libzip.pc
-    $PORT install ImageMagick +natron -x11
     $PORT install ImageMagick7 +natron -x11 -openexr
     $PORT install ffmpeg +gpl2 +highbitdepth +natronmini
     # COMMERCIAL builds (NATRON_LICENSE=COMMERCIAL): LGPL FFmpeg, LibRaw and libheif in libexec
@@ -502,14 +507,14 @@ step_libs() {
 # pip can't use a SOCKS proxy (vendored urllib3 bug), so fetch the wheel with curl,
 # check it against the expected sha256, and install it offline.
 pip_install_wheel() { # project version sha256
-    local json url file sha d
+    local url file sha d
     d=$(mktemp -d /tmp/wheel.XXXX)
-    json=$(curl -fsSL "https://pypi.org/pypi/$1/$2/json")
-    read -r url sha < <(printf '%s' "$json" | python$pyver -c 'import json,sys
+    curl -fsSL "${CURL_RETRY[@]}" -o "$d/release.json" "https://pypi.org/pypi/$1/$2/json"
+    read -r url sha < <(python$pyver -c 'import json,sys
 u=[u for u in json.load(sys.stdin)["urls"] if u["packagetype"]=="bdist_wheel"][0]
-print(u["url"], u["digests"]["sha256"])')
+print(u["url"], u["digests"]["sha256"])' < "$d/release.json")
     file=$d/$(basename "$url")
-    curl -fsSL -o "$file" "$url"
+    curl -fsSL "${CURL_RETRY[@]}" -o "$file" "$url"
     [ "$sha" = "$3" ] || { echo "PyPI lists sha256 $sha for $1 $2, expected $3"; return 1; }
     [ "$(shasum -a 256 "$file" | cut -d" " -f1)" = "$3" ] || { echo "sha256 mismatch for $file"; return 1; }
     sudo pip-$pyver install --no-index --no-deps "$file"
@@ -527,11 +532,10 @@ step_python_qt() {
     sudo port select --set sphinx py$pyv-sphinx
     pip_install_wheel QtPy 1.11.2 83c502973e9fdd7b648d8267a421229ea3d9a0651c22e4c65a4d9228479c39b6
     local py=/opt/local/Library/Frameworks/Python.framework/Versions/$pyver
-    [ -e $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2-$pyver ] ||
-        sudo ln -s shiboken2 $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2-$pyver
     sudo ln -sf shiboken2-$pyver /opt/local/bin/shiboken2
     [ -e /opt/local/Library/lib ] || sudo ln -s Frameworks /opt/local/Library/lib
-    [ -f $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2-$pyver ]
+    # the generator that Natron's CMake build uses (cmake/PySide2FromPython.cmake)
+    [ -x $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2 ]
 }
 
 # Idempotent fixes of installed files that a port upgrade may undo, and the port selections
@@ -544,9 +548,6 @@ step_fixups() {
     sudo port select --set python python$pyv
     sudo port select --set python3 python$pyv
     sudo port select --set sphinx py$pyv-sphinx
-    local py=/opt/local/Library/Frameworks/Python.framework/Versions/$pyver
-    [ -e $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2-$pyver ] ||
-        sudo ln -s shiboken2 $py/lib/python$pyver/site-packages/shiboken2_generator/shiboken2-$pyver
     sudo ln -sf shiboken2-$pyver /opt/local/bin/shiboken2
     [ -e /opt/local/Library/lib ] || sudo ln -s Frameworks /opt/local/Library/lib
     if [ -x /opt/local/bin/dmgbuild-$pyver ]; then sudo ln -sf dmgbuild-$pyver /opt/local/bin/dmgbuild; fi
@@ -558,7 +559,7 @@ step_dmgtools() {
     [ -e /opt/local/bin/dmgbuild ] || sudo ln -s dmgbuild-$pyver /opt/local/bin/dmgbuild
     command -v dmgbuild || { echo "dmgbuild not in PATH"; ls /opt/local/bin | grep -i dmgbuild || true; exit 1; }
     dmgbuild --help > /dev/null
-    command -v oiiotool && command -v identify
+    command -v oiiotool && command -v sips
 }
 
 
@@ -627,7 +628,7 @@ step_pins() {
 step_python_migrate() {
     local site=/opt/local/Library/Frameworks/Python.framework/Versions/$pyver/lib/python$pyver/site-packages
     if ! port -q installed py$pyv-pyside2 2>/dev/null | grep -q '(active)' ||
-        ! [ -f $site/shiboken2_generator/shiboken2-$pyver ] ||
+        ! [ -x $site/shiboken2_generator/shiboken2 ] ||
         ! python$pyver -c 'import qtpy, PySide2.QtCore' 2>/dev/null; then
         echo "===== installing the Python $pyver ports"
         step_python_qt
@@ -649,7 +650,7 @@ step_python_migrate() {
 bundle_roots() {
     echo dbus glib2 libjpeg-turbo libpng tiff expat libmng boost cairo x264 x265 libvpx libraw \
         openexr minizip-ng pystring opencolorio opencolorio1 seexpr211 librsvg poppler librevenge \
-        libcdr-0.1 sox libzip ImageMagick ImageMagick7 ffmpeg openimageio python$pyv py$pyv-pyside2 libomp
+        libcdr-0.1 sox libzip ImageMagick7 ffmpeg openimageio python$pyv py$pyv-pyside2 libomp
     port -q installed active | awk '$1 ~ /^qt5-/ {print $1}'
 }
 macho_files() { # NUL-separated paths on stdin: print the Mach-O files
@@ -823,6 +824,16 @@ step_update() {
     overlay_check "; reintegrate it on the host first"
     # pinned ports first, so that their dependents are upgraded against the right versions
     step_pins
+    # ImageMagick 6: no longer used (the DMG reads the background size with sips), for the images
+    # created before step_libs dropped it; kept if another installed port still depends on it.
+    # Before the outdated ports, so that it isn't upgraded first; every installed version, since
+    # with several installed "port uninstall ImageMagick" refuses to choose.
+    if port -q installed ImageMagick 2>/dev/null | grep -q . && [ -z "$(port -q dependents ImageMagick 2>/dev/null)" ]; then
+        echo "===== uninstalling ImageMagick (6)"
+        for v in $(port -q installed ImageMagick | awk '{print $2}'); do
+            $PORT uninstall ImageMagick "$v"
+        done
+    fi
     local outdated
     outdated=$(port -q echo outdated | awk '{print $1}')
     for p in $outdated; do
@@ -893,28 +904,12 @@ step_cleanup() {
     df -h /
 }
 
+# Natron, the plug-ins and the DMG (build-dmg.sh, which is not part of the SDK key), through the
+# proxy of this VM
 step_build() {
     start_http_proxy
-    if [ "${NATRON_LICENSE:-GPL}" = "COMMERCIAL" ]; then
-        # step_libs and step_update install them: fail now rather than after building Natron
-        for p in ffmpeg-lgpl libraw-lgpl libheif-lgpl; do
-            if ! port -q installed "$p" 2>/dev/null | grep -q '(active)'; then
-                echo "Error: $p is not installed in this image, update it with: tools/tart/natron-sdk.sh update"
-                return 1
-            fi
-        done
-    fi
-    mkdir -p "$WORKSPACE"
-    cd "$NATRON/tools/jenkins"
-    env NOUPDATE=1 WORKSPACE="$WORKSPACE" NATRON_MACOS_MIN="$macos_target" NATRON_LICENSE="${NATRON_LICENSE:-GPL}" \
-        GIT_URL=https://github.com/NatronGitHub/Natron.git GIT_BRANCH="${GIT_BRANCH:-RB-2.6}" \
-        UNIT_TESTS="${UNIT_TESTS:-false}" BUILD_NAME=natron_github_RB2 BUILD_NUMBER=1 \
-        COMPILE_TYPE=release MKJOBS="$JOBS" \
-        NATRON_BUILD_SYSTEM="${NATRON_BUILD_SYSTEM:-cmake}" NATRON_EXTRA_CMAKE_FLAGS="${NATRON_EXTRA_CMAKE_FLAGS:-}" \
-        ./launchBuildMain.sh
-    # launchBuildMain.sh can exit 0 after a failed sub-step: require the DMG
-    ls -l "$WORKSPACE/builds_archive/natron_github_RB2/1/"
-    ls "$WORKSPACE"/builds_archive/natron_github_RB2/1/*.dmg
+    env NATRON="$NATRON" WORKSPACE="$WORKSPACE" MKJOBS="$JOBS" NATRON_MACOS_MIN="$macos_target" \
+        bash "$NATRON/tools/tart/build-dmg.sh"
 }
 
 SDK_STEPS="disk nobrew clt macports macports_conf overlay sync pins osmesa compiler tools libs python_qt dmgtools rebuild_target fixups"

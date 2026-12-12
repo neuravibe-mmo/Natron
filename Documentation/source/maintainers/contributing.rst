@@ -104,12 +104,12 @@ Code style
 
 Style is enforced automatically by **astyle** through the pre-commit hook, as
 described in :ref:`maint-building`. Install the hook, and if it rejects a
-commit, run astyle with the pinned flags and re-stage. Pull requests that do not
-match the style can still be merged after a maintainer reformats them, but you
-save everyone time by formatting first. Beyond formatting, match the
-surrounding code: the idioms in :ref:`maint-design` (namespace macros,
-``Fwd`` typedefs, PIMPL, the ``…I`` interfaces, ``shared_ptr`` ownership rules)
-are conventions, not suggestions.
+commit, re-format the file with ``.git-hooks/pre-commit --fix`` and re-stage.
+Pull requests that do not match the style can still be merged after a
+maintainer reformats them, but you save everyone time by formatting first.
+Beyond formatting, match the surrounding code: the idioms in
+:ref:`maint-design` (namespace macros, ``Fwd`` typedefs, PIMPL, the ``…I``
+interfaces, ``shared_ptr`` ownership rules) are conventions, not suggestions.
 
 .. _maint-tests:
 
@@ -167,7 +167,12 @@ a time. A crash at exit with some plug-ins only prints a warning, unless
 ``--strict-exit`` is given. ``--debugger`` (or ``NATRON_TEST_WRAPPER=/path/to/wrapper``)
 runs Natron under lldb with ``Tests/gui/natron-lldb.sh``: a crash prints the backtraces
 of all threads and exits with status 139, without the macOS crash dialog. The same
-script can run ``NatronRenderer``, ``natron-python`` or ``Tests``.
+script can run ``NatronRenderer``, ``natron-python`` or ``Tests``. It passes SIGTERM and
+SIGINT to the program, and kills the program when it is itself interrupted (by
+``timeout -s TERM``). ``NATRON_LLDB_STDIN`` gives the program's input (``/dev/null`` by
+default), ``NATRON_LLDB_ENV="NAME=value ..."`` sets environment variables that macOS
+strips from lldb's own (``DYLD_*``), and ``NATRON_LLDB_PASSTHROUGH=1`` keeps the caller's
+standard input and outputs for the program; the script's header has the details.
 
 Caches of the test runs
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -230,10 +235,17 @@ the consolidated list (several are referenced from the P0 leads in
   (or ``-DNATRON_SANITIZE=address``) — the fastest way into
   use-after-free and destruction-order bugs such as crashes when a project is
   closed, or opened and closed repeatedly.
-- **Thread sanitizer / stuck-thread backtraces.** For deadlocks and stalls,
-  run under a thread sanitizer or attach a debugger and dump all thread
-  backtraces; the suspects are the scheduler condition variables, cache-entry
+- **Thread sanitizer / stuck-thread backtraces.** For data races, configure
+  with ``-DNATRON_SANITIZE=thread`` and run the tests as the weekly
+  ThreadSanitizer job does (see :doc:`github-builds`), on Linux:
+  ``TSAN_OPTIONS="suppressions=<source>/Tests/tsan.supp
+  ignore_noninstrumented_modules=1 allocator_may_return_null=1"
+  OFX_PLUGIN_PATH=<plug-ins> OCIO=<config.ocio> setarch -R Tests/Tests
+  --gtest_filter=...``. Such a build doesn't detect lock-order inversions of
+  Qt's mutexes. For deadlocks and stalls, attach a debugger and dump all
+  thread backtraces; the suspects are the scheduler condition variables, cache-entry
   locks, and the "being rendered elsewhere" wait (see :ref:`maint-rendering`).
+  Check the threads involved against the lock order of :ref:`maint-threading`.
 - **Headless reproduction.** Reproduce render bugs with ``NatronRenderer`` (no
   GUI) to isolate engine issues from GUI ones and to run under sanitizers
   cleanly.
@@ -317,11 +329,21 @@ The procedure, from an up-to-date RB-2.6 checkout with ``gh`` authenticated:
    refuses to run when ``CHANGELOG.md`` has uncommitted changes: a second
    ``--write`` would add the lines again.
 4. **Editorial pass**, which can't be automated: a person rewrites (or reviews
-   a rewrite of) the topmost version for users. One entry
-   per user-visible change; related fixes merged into one line; internal items
-   removed (refactors, test-only, CI and documentation-only changes, follow-ups
-   of features that no release has shipped yet); every pull request and issue
-   reference kept.
+   a rewrite of) the topmost version for users, who should be able to read
+   it in a few minutes. It keeps only user-facing changes, in short lines:
+   related changes merged into as few lines as possible, grouped by feature
+   area (in ``Plugins``, at most one line per plug-in, named as in Natron's
+   menus; several plug-ins may share a line), and what users must know when
+   they upgrade (format changes, removed features, new requirements such as
+   the minimum OS version, renders that change) stated explicitly, as a line
+   or a short clause. Internal changes (build system, CI, packaging
+   internals, tests, refactors, documentation for maintainers, crashes and
+   races that users would not describe, fixes of features that no release
+   has shipped) and the fixes users would not notice are folded into one
+   ``Bug fixes, performance improvements.`` line at the end of ``Changes``
+   and of ``Plugins``; their references are dropped (the pull request
+   descriptions keep them). The edited version is the reference: the next
+   ``--write`` keeps its lines and only adds and regroups the new ones.
 5. Run the same command with ``--commit``. It commits ``CHANGELOG.md`` as it
    is, with the message saved by ``--write`` (``CHANGELOG: collect #a..#b``,
    and one ``Merged-until:`` trailer per repository); it fetches and pushes

@@ -108,21 +108,45 @@ jobs:
       - name: Unit tests of the Python tools (tools/utils)
         shell: bash
         run: python3 -m unittest discover -s tools/utils -p 'test_*.py' -v
+      - name: Check that the SIGNAL()/SLOT() strings are normalized
+        # tools/normalize/README.md: normalize.py, the Qt 5 rules (the normalize_tool test checks
+        # it against Qt's own); it needs no build, so it runs first (a few seconds), and it
+        # still reports when the step before it failed
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          read -r -a dirs <<< "$(.git-hooks/pre-commit --dirs)"
+          status=0
+          files=$(python3 tools/normalize/normalize.py "${dirs[@]}") || status=$?
+          if [ "$status" = 1 ]; then
+            echo "::error::SIGNAL()/SLOT() strings to normalize in:"
+            echo "$files"
+            echo "Fix them with:"
+            echo "  python3 tools/normalize/normalize.py --modify ${files//$'\n'/ }"
+            exit 1
+          elif [ "$status" != 0 ]; then
+            echo "::error::tools/normalize/normalize.py failed (status $status)"
+            exit 1
+          fi
       # The licence lists (tools/license: bundled-libraries.txt, components/README.md and
       # Gui/GuiResources.qrc) must agree, else the package jobs fail at their end; and the
-      # package-check and release scripts' own tests (a few seconds)
+      # package-check, release and workflow scripts' own tests (a few seconds)
       - name: Unit tests of the licence, package and release scripts
         shell: bash
         run: |
           tools/license/check-bundled-licenses_test.sh
+          tools/license/check-static-lgpl_test.sh
+          tools/license/source-archive_test.sh
           .github/workflows/collect_bundled_licenses_test.sh
           .github/workflows/sdk_release_test.sh
+          .github/workflows/install_natron_pacman_repo_test.sh
           .github/workflows/publish_weekly_test.sh
           tools/jenkins/release-ref_test.sh
           tools/jenkins/check-plugin-bundles_test.sh
           tools/jenkins/check-gpl-libraw_test.sh
           tools/jenkins/include/scripts/build-Linux-sdk_test.sh
           .github/workflows/check_natron_tests_test.sh
+          .github/workflows/natron_commit_test.sh
       # Since Ubuntu 26.04, apt installs the amd64v3 builds of the packages (-march=x86-64-v3) on the CPUs that
       # support them, the GitHub runners included. The amd64v3 libcairo2 1.18.4-3 rasterizes mesh patterns with
       # holes (most pixels of a patch stay empty), so the Roto feathers render transparent (RotoRenderTest,
@@ -153,11 +177,12 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev \
+          sudo apt-get install -y build-essential ninja-build libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev \
             qt5-qmake qtbase5-dev qtdeclarative5-dev \
             python3-dev libshiboken2-dev libpyside2-dev python3-pyside2.qtwidgets python3-qtpy \
             clang ccache libgtest-dev gdb \
-            libgl1-mesa-dri mesa-utils x11-utils openbox
+            libgl1-mesa-dri mesa-utils x11-utils openbox \
+            ocl-icd-libopencl1 pocl-opencl-icd
 
       # The GUI tests need an OpenGL context (Mesa llvmpipe under Xvfb, see #536); without one,
       # they are skipped (exit status 77), not failed. This step only explains that in the log.
@@ -168,7 +193,7 @@ jobs:
 
       - name: Download OpenColorIO-Configs
         run: |
-          wget https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           tar xzf Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           mv OpenColorIO-Configs-Natron-v${OCIO_CONFIG_VERSION} OpenColorIO-Configs
 
@@ -180,18 +205,19 @@ jobs:
       - name: Download the large test project (weekly)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          wget -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
           echo "$LARGE_PROJECT_SHA256  Spaceship_Natron_23.ntp" | sha256sum -c
           echo "NATRON_TEST_LARGE_PROJECT=$PWD/Spaceship_Natron_23.ntp" >> "$GITHUB_ENV"
 
       - name: Download Plugins
         run: |
           mkdir Plugins && cd Plugins
-          wget https://github.com/NatronGitHub/openfx-io/releases/download/natron_testing/openfx-io-build-ubuntu_24-testing.zip
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/openfx-io/releases/download/natron_testing/openfx-io-build-ubuntu_24-testing.zip
           unzip openfx-io-build-ubuntu_24-testing.zip
           # Misc, CImg and Shadertoy (the RotoPaint, Tracker, Shuffle, Merge... tests need them), built on
-          # Rocky Linux 9: openfx-misc no longer updates its ubuntu_24 bundle
-          wget https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-rocky9-testing.zip
+          # Rocky Linux 9: openfx-misc no longer updates its ubuntu_24 bundle. Shadertoy loads only with OpenGL:
+          # headless.destroy_gl_node_during_render accepts the runner's software renderer (Tests/CMakeLists.txt)
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-rocky9-testing.zip
           unzip openfx-misc-build-rocky9-testing.zip
           cd ..
 
@@ -217,8 +243,9 @@ jobs:
           esac
           ccache -z
           mkdir build && cd build
-          cmake "${cfg[@]}" ../
-          make -j$(nproc)
+          # TestsOpenCLCPU: the OpenCL render tests on PoCL's CPU device
+          cmake -G Ninja "${cfg[@]}" -DNATRON_TESTS_OPENCL_CPU=ON ../
+          cmake --build . -j$(nproc)
 
       - name: ccache statistics
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
@@ -346,7 +373,7 @@ jobs:
 
       - name: Download OpenColorIO-Configs
         run: |
-          wget https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           tar xzf Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           mv OpenColorIO-Configs-Natron-v${OCIO_CONFIG_VERSION} OpenColorIO-Configs
 
@@ -356,7 +383,7 @@ jobs:
       - name: Download the large test project (weekly)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          wget -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
           echo "$LARGE_PROJECT_SHA256  Spaceship_Natron_23.ntp" | sha256sum -c
           echo "NATRON_TEST_LARGE_PROJECT=$(cygpath -m "$PWD")/Spaceship_Natron_23.ntp" >> "$GITHUB_ENV"
 
@@ -383,7 +410,7 @@ jobs:
           ccache -z
           mkdir build && cd build
           cmake -G Ninja "${cfg[@]}" ../
-          ninja
+          cmake --build . -j$(nproc)
 
       - name: ccache statistics
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
@@ -409,10 +436,12 @@ jobs:
           # wrong directory and finds no tests (it then exits 0).
           set -e
           mkdir -p ofx-plugins && cd ofx-plugins
-          wget https://github.com/NatronGitHub/openfx-io/releases/download/natron_testing/openfx-io-build-windows_ucrt64-testing.zip
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/openfx-io/releases/download/natron_testing/openfx-io-build-windows_ucrt64-testing.zip
           unzip -q openfx-io-build-windows_ucrt64-testing.zip
-          # Misc, CImg and Shadertoy (the RotoPaint, Tracker, Shuffle, Merge... tests need them)
-          wget https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-windows_ucrt64-testing.zip
+          # Misc, CImg and Shadertoy (the RotoPaint, Tracker, Shuffle, Merge... tests need them). Shadertoy loads
+          # only with OpenGL, and this runner has no OpenGL renderer that Natron can use: here
+          # headless.destroy_gl_node_during_render skips (it runs on Linux, with the software renderer)
+          wget --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-windows_ucrt64-testing.zip
           unzip -q openfx-misc-build-windows_ucrt64-testing.zip
           cd ..
 
@@ -469,7 +498,7 @@ jobs:
       MACPORTS_PKG_SHA256: 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
       MACPORTS_CACHE_VERSION: 2
       MACPORTS_PORTS: >-
-        cmake pkgconfig zstd python311 py311-pyside2 py311-qtpy boost expat cairo gtest
+        cmake ninja pkgconfig zstd python311 py311-pyside2 py311-qtpy boost expat cairo gtest
       PYVER: '3.11'
       # not CONFIG: MSYS2's pacman scripts read $CONFIG as their configuration file
       CI_CONFIG: ${{ matrix.config }}
@@ -516,7 +545,7 @@ jobs:
 
       - name: Install MacPorts
         run: |
-          curl -fsSL --retry 5 -o MacPorts.pkg \
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o MacPorts.pkg \
             "https://github.com/macports/macports-base/releases/download/v${MACPORTS_VERSION}/MacPorts-${MACPORTS_VERSION}-15-Sequoia.pkg"
           echo "${MACPORTS_PKG_SHA256}  MacPorts.pkg" | shasum -a 256 -c -
           sudo installer -pkg MacPorts.pkg -target /
@@ -592,14 +621,17 @@ jobs:
           rm -rf ~/macports-cache
           port installed $MACPORTS_PORTS
           python3 --version
-          command -v python3 pkg-config cmake
+          command -v python3 pkg-config cmake ninja
           cmake --version
           test -x /opt/local/Library/Frameworks/Python.framework/Versions/$PYVER/lib/python$PYVER/site-packages/shiboken2_generator/shiboken2
           if command -v brew; then echo "::error::Homebrew is still in PATH"; exit 1; fi
 
       - name: Download OpenColorIO-Configs
         run: |
-          curl -fsSL --retry 5 https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz | tar xzf -
+          # (to a file: after a failed partial transfer, a retry would append a second copy to a pipe)
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o ocio-configs.tar.gz https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIG_VERSION}.tar.gz
+          tar xzf ocio-configs.tar.gz
+          rm ocio-configs.tar.gz
           mv OpenColorIO-Configs-Natron-v${OCIO_CONFIG_VERSION} OpenColorIO-Configs
 
       - name: Build Natron (CMake, ${{ matrix.config }})
@@ -614,7 +646,7 @@ jobs:
             Fast) cfg=(-DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG=-O1 -DCMAKE_CXX_FLAGS_DEBUG=-O1) ;;
             *) cfg=(-DCMAKE_BUILD_TYPE=$CI_CONFIG) ;;
           esac
-          cmake -S . -B build "${cfg[@]}" -DNATRON_BUILD_TESTS=ON \
+          cmake -S . -B build -G Ninja "${cfg[@]}" -DNATRON_BUILD_TESTS=ON \
             -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
             -DCMAKE_PREFIX_PATH="/opt/local/libexec/qt5;/opt/local" \
             -DPython3_EXECUTABLE=/opt/local/bin/python${PYVER}

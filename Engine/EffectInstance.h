@@ -176,6 +176,9 @@ public:
         // Set to false if you don't want the node to render using the GPU at all
         bool allowGPURendering;
 
+        // the GPU APIs whose render of this node failed (GPURender.h): the next one, or the CPU (the CPU retry)
+        unsigned int excludedGPUApis;
+
         // the time that was passed to the original renderRoI call of the caller node
         double callerRenderTime;
 
@@ -198,6 +201,7 @@ public:
             , calledFromGetImage(false)
             , returnStorage(eStorageModeRAM)
             , allowGPURendering(true)
+            , excludedGPUApis(0)
             , callerRenderTime(0.)
             , renderAgainCount(0)
         {
@@ -231,6 +235,7 @@ public:
             , calledFromGetImage(calledFromGetImage)
             , returnStorage(returnStorage)
             , allowGPURendering(true)
+            , excludedGPUApis(0)
             , callerRenderTime(callerRenderTime)
             , renderAgainCount(0)
         {
@@ -921,7 +926,7 @@ public:
 
     bool getThreadLocalRegionsOfInterests(RoIMap & roiMap) const;
 
-    /// the OpenGL context of the frame render on this thread (ParallelRenderArgs::openGLLease), nullptr if none
+    /// the OpenGL slot of the frame render on this thread (ParallelRenderArgs::openGLLease), nullptr if none
     const OpenGLFrameLease* getThreadLocalOpenGLFrameLease() const;
 
     /**
@@ -939,7 +944,7 @@ public:
     static bool isUpstreamOfRefusedGPUWait();
 
     /// The calling thread holds a render lock (the lock of a node or of an Unsafe plug-in, see RenderLock in
-    /// EffectInstanceRenderRoI.cpp): it must not wait for a GPU context (OpenGLFrameLease)
+    /// EffectInstanceRenderRoI.cpp)
     static bool isRenderLockHeldByThisThread();
 
     void getThreadLocalInputImages(InputImagesMap* images) const;
@@ -1026,12 +1031,16 @@ protected:
         return eStatusOK;
     }
 
+    // transformEdges: set to the edge handling of the transform (kNatronOfxImageEffectPropTransformEdges, ofxNatron.h:
+    // 0 none, 1 black outside, 2 extend edges) when it returns eStatusOK. It is never null (getTransform_public() passes
+    // a local), and it is 0 on entry
     virtual StatusEnum getTransform(double /*time*/,
                                     const RenderScale & /*renderScale*/,
                                     bool /*draftRender*/,
                                     ViewIdx /*view*/,
                                     EffectInstancePtr* /*inputToTransform*/,
-                                    Transform::Matrix3x3* /*transform*/) WARN_UNUSED_RETURN
+                                    Transform::Matrix3x3* /*transform*/,
+                                    int* /*transformEdges*/) WARN_UNUSED_RETURN
     {
         return eStatusReplyDefault;
     }
@@ -1040,12 +1049,14 @@ public:
 
 
     StatusEnum render_public(const RenderActionArgs & args) WARN_UNUSED_RETURN;
+    // transformEdges, if not null: the edge handling of the transform (see getTransform())
     StatusEnum getTransform_public(double time,
                                    const RenderScale & renderScale,
                                    bool draftRender,
                                    ViewIdx view,
                                    EffectInstancePtr* inputToTransform,
-                                   Transform::Matrix3x3* transform) WARN_UNUSED_RETURN;
+                                   Transform::Matrix3x3* transform,
+                                   int* transformEdges = nullptr) WARN_UNUSED_RETURN;
 
 protected:
 /**
@@ -1104,6 +1115,10 @@ public:
      * @param roiPixel If non NULL will be set to the render window used to render the image, that is, either the
      * region of interest of this effect on the input effect we want to render or the optionalBounds if set, but
      * converted to pixel coordinates
+     * @param transform If non NULL will be set to the folded transform of the input (see tryConcatenateTransforms()),
+     * or to NULL
+     * @param transformEdges If non NULL will be set to the edge handling of that folded transform
+     * (kNatronOfxImageEffectPropTransformEdges, ofxNatron.h), or to 0
      */
     ImagePtr getImage(int inputNb,
                                       const double time,
@@ -1116,7 +1131,8 @@ public:
                                       const StorageModeEnum returnStorage,
                                       const ImageBitDepthEnum* textureDepth,
                                       RectI* roiPixel,
-                                      Transform::Matrix3x3Ptr* transform = 0) WARN_UNUSED_RETURN;
+                                      Transform::Matrix3x3Ptr* transform = 0,
+                                      int* transformEdges = nullptr) WARN_UNUSED_RETURN;
     virtual void aboutToRestoreDefaultValues() OVERRIDE FINAL;
     virtual bool shouldCacheOutput(bool isFrameVaryingOrAnimated, double time, ViewIdx view, int visitsCount) const;
 
@@ -1384,6 +1400,16 @@ public:
         return ePluginOpenGLRenderSupportNone;
     }
 
+    /// The instance's support of a buffer GPU API (OpenCL, Metal, CUDA: GPURender.h); OpenGL's is supportsOpenGLRender()
+    virtual GPUSupport supportsGPURender(GPUApi api) const;
+
+    /// The instance can render on the CPU: kOfxImageEffectPropCPURenderSupported isn't "false", and it needs no OpenGL
+    /// unless it set kOfxImageEffectPropCPURenderSupported to "true" itself (OfxEffectInstance::canRenderOnCPU())
+    virtual bool canRenderOnCPU() const
+    {
+        return true;
+    }
+
     /**
      * @brief If this effect is a writer then the file path corresponding to the output images path will be fed
      * with the content of pattern.
@@ -1452,9 +1478,9 @@ public:
     }
 
     /**
-     * @brief If the plug-in calls timelineGoTo and we're during a render/instance changed action,
-     * then all the knobs will retrieve the current time as being the one in the last render args thread-storage.
-     * This function is here to update the last render args thread storage.
+     * @brief If the plug-in calls gotoTime (OfxTimeLineSuiteV1) in an instance changed action, the knobs read their
+     * values without a time (getValue()) at the time of the render args of that action (getCurrentTime()): this sets
+     * that time, so that they read them at the new time of the timeline. Other render args keep their time.
      **/
     void updateThreadLocalRenderTime(double time);
 
@@ -1516,6 +1542,9 @@ public:
         std::map<int, ImagePremultiplicationEnum> inputPremult;
         ImagePremultiplicationEnum outputPremult;
         bool useOpenGL;
+        /// rendered with a GPU API, OpenGL or another one (GPURender.h): the render window in one action, on the frame's
+        /// thread, not cached
+        bool useGPU;
         void* glContextData; ///< see RenderActionArgs::glContextData
 
         ImagePlanesToRender()
@@ -1524,6 +1553,7 @@ public:
             , inputPremult()
             , outputPremult(eImagePremultiplicationPremultiplied)
             , useOpenGL(false)
+            , useGPU(false)
             , glContextData(nullptr)
         {
         }
@@ -1542,6 +1572,13 @@ public:
     bool getThreadLocalRenderedPlanes(std::map<ImagePlaneDesc, EffectInstance::PlaneToRender >*  planes,
                                       ImagePlaneDesc* planeBeingRendered,
                                       RectI* renderWindow) const;
+
+    /**
+     * @brief If the caller thread is currently rendering an image, returns the plane being rendered (set only
+     * for an effect that is not multi-planar, else empty), without copying the planes.
+     * To be called exclusively on a render thread.
+     **/
+    bool getThreadLocalPlaneBeingRendered(ImagePlaneDesc* planeBeingRendered) const;
 
     bool getThreadLocalNeededComponents(ComponentsNeededMapPtr* neededComps) const;
 
@@ -1963,10 +2000,66 @@ public:
                                   InputMatrixMap* inputTransforms);
 
 
+    // clampRoIToRoDEdges() with the RoD of source (at time, scale, view) and a strip 2 source pixels thick (at the render
+    // scale and pixel aspect ratio): the pixels that a render repeating the edges of source reads. A null roi
+    // (canonical), or a null or failed RoD, is left alone (#2564).
+    static void clampRoIToSourceEdges(const EffectInstancePtr& source,
+                                      double time,
+                                      const RenderScale & scale,
+                                      ViewIdx view,
+                                      RectD* roi);
+
+    // The rule of openfx-supportext's ofxsTransformRoIToNearestEdge (openfx-supportext#363), which this clamp replaces
+    // on Natron. On each side of each axis of srcRoD (not null), where the near end of roi is before that edge plus the
+    // strip (stripX or stripY thick, clipped to srcRoD), roi gets that strip added: its far end reaches at least the end
+    // of the strip, and its near end at least the edge (it starts at the edge when it misses srcRoD on that side or only
+    // touches it). A larger roi never gives fewer pixels once clipped to srcRoD. Elsewhere roi is unchanged.
+    // Keep in step with openfx-supportext's ofxsTransformRoIToNearestEdge, with the documentation of
+    // kNatronOfxImageEffectHostPropSupportsTransformEdges in ofxNatron.h, and with the copy of this rule in
+    // openfx-supportext's tests (hostClampRoI(), tests/cmake/functional/transform3x3_roi.cpp).
+    static void clampRoIToRoDEdges(const RectD& srcRoD,
+                                   double stripX,
+                                   double stripY,
+                                   RectD* roi);
+
+    // The input whose edges this effect's own transform repeats, or -1:
+    // - an effect that can transform: the input of its transform action when that action succeeds in a non-draft render
+    //   and its edge value isn't Black Outside (kNatronOfxImageEffectPropTransformEdges);
+    // - an effect that only applies transforms on some inputs (getInputsHoldingTransform(), a masked Transform3x3): the
+    //   input of its transform action, unless that action succeeds with Black Outside; if it fails (a blur, no inverse),
+    //   the edge handling isn't known and counts as repeating, on its first input that holds transforms.
+    // openfx-supportext's Transform3x3 skips its own edge clamp exactly when Natron clamps
+    // (Transform3x3Plugin::hostClampsRoIToEdges(): masked, or the action succeeds in a non-draft render), so these must
+    // stay in step; with a Black Outside edge value nothing needs a clamp, unless a folded Extend Edges repeats the
+    // edges (InputMatrix::repeatsEdges). Natron tells the two kinds apart by kFnOfxImageEffectCanTransform, SupportExt
+    // by its masked variant: an unmasked effect that turns kFnOfxImageEffectCanTransform off at run time (Reformat
+    // without Preserve BBox) is one that only applies transforms here. The two still agree while its transform action
+    // succeeds, which it does unless a format is empty.
+    int getOwnTransformRepeatedEdgesInput(double time,
+                                          const RenderScale & scale,
+                                          ViewIdx view);
+
+    // Clamps, in inputsRoi, the RoI of the input ownInput (getOwnTransformRepeatedEdgesInput(), -1: none) to that input's
+    // edges (clampRoIToSourceEdges()), unless it is folded (in foldedTransforms, which may be null: transformInputRois()
+    // clamps it then). The plug-in leaves its RoI where its transform maps it, which may miss the input on an axis
+    // (openfx-supportext leaves that clamp to a host that sets kNatronOfxImageEffectHostPropSupportsTransformEdges and
+    // can transform the effect). Both the request pass and a render without one (renderInputImagesForRoI()) call it.
+    void clampOwnTransformInputRoI(int ownInput,
+                                   const InputMatrixMapPtr& foldedTransforms,
+                                   double time,
+                                   const RenderScale & scale,
+                                   ViewIdx view,
+                                   RoIMap* inputsRoi);
+
+    // Maps the RoIs of the inputs that hold a folded transform by the inverse of its matrix, onto the source of
+    // the fold. When the receiver repeats the source's edges (InputMatrix::repeatsEdges), a mapped RoI that misses
+    // the source's RoD (at time, view) on an axis is clamped to the source's edge there instead (#2564).
     static void transformInputRois(const EffectInstance* self,
                                    const InputMatrixMapPtr& inputTransforms,
                                    double par,
                                    const RenderScale & scale,
+                                   double time,
+                                   ViewIdx view,
                                    RoIMap* inputRois,
                                    std::map<int, EffectInstancePtr>* reroutesMap);
     struct RenderArgs

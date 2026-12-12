@@ -195,8 +195,10 @@ else
     echo "APPLNtrn" > "${package}/Contents/PkgInfo"
 fi
 
-for bin in IO Misc CImg Arena GMIC Shadertoy Extra Magick OCL; do
-    ofx_binary="${package}/Contents/Plugins/OFX/Natron/${bin}.ofx.bundle/Contents/MacOS/${bin}.ofx"
+# every plug-in bundle (GMIC<G'MIC major>.ofx.bundle among them: GMIC4.ofx.bundle, #2671)
+for bundle in "${package}/Contents/Plugins/OFX/Natron"/*.ofx.bundle; do
+    bin="$(basename "$bundle" .ofx.bundle)"
+    ofx_binary="${bundle}/Contents/MacOS/${bin}.ofx"
 
     #Strip binary
     if [ -x "$ofx_binary" ] && [ "$COMPILE_TYPE" != "debug" ]; then
@@ -859,42 +861,6 @@ for bin in "${natronbins[@]}" "${otherbins[@]}"; do
             done
         fi
 
-        LIBADD=( )
-
-        #############################
-        # test if ImageMagick is used
-        if otool -L "${binary}"  | grep -F libMagick > /dev/null; then
-            # Check that ImageMagick is properly installed
-            if ! pkg-config --modversion ImageMagick >/dev/null 2>&1; then
-                echo "Missing ImageMagick -- please install ImageMagick ('sudo port install ImageMagick +no_x11 +universal') and try again." >&2
-                exit 1
-            fi
-
-            # Update the ImageMagick path in startup script.
-            IMAGEMAGICKVER="$(pkg-config --modversion ImageMagick)"
-            IMAGEMAGICKMAJ=${IMAGEMAGICKVER%.*.*}
-            IMAGEMAGICKLIB="$(pkg-config --variable=libdir ImageMagick)"
-            IMAGEMAGICKSHARE="$(pkg-config --variable=prefix ImageMagick)/share"
-            # if I get this right, ${GSED} substitutes in the exe the occurrences of IMAGEMAGICKVER
-            # into the actual value retrieved from the package.
-            # We don't need this because we use MAGICKCORE_PACKAGE_VERSION declared in the <magick/magick-config.h>
-            # ${GSED} -e "s,IMAGEMAGICKVER,$IMAGEMAGICKVER,g" --in-place $pkgbin/DisparityKillerM
-
-            # copy the ImageMagick libraries (.la and .so)
-            cp -r "$IMAGEMAGICKLIB/ImageMagick-$IMAGEMAGICKVER" "${pkglib}/"
-            if [ ! -d "${pkglib}/share" ]; then
-                mkdir "${pkglib}/share"
-            fi
-            cp -r "$IMAGEMAGICKSHARE/ImageMagick-$IMAGEMAGICKMAJ" "${pkglib}/share/"
-
-            # see http://stackoverflow.com/questions/7577052/bash-empty-array-expansion-with-set-u
-            LIBADD=(${LIBADD[@]+"${LIBADD[@]}"} "${pkglib}/ImageMagick-$IMAGEMAGICKVER"/modules-*/*/*.so)
-            #WITH_IMAGEMAGICK=yes
-        fi
-
-        # expand glob patterns in LIBADD (do not double-quote ${LIBADD})
-        #LIBADD="$(echo ${LIBADD})"
-
         # Find out the library dependencies
         # (i.e. ${LOCAL} or ${MACPORTS}), then loop until no changes.
         nfiles=0
@@ -903,7 +869,7 @@ for bin in "${natronbins[@]}" "${otherbins[@]}"; do
         while $endl; do
             #echo -e "\033[1mLooking for dependencies.\033[0m Round" $a
             # see http://stackoverflow.com/questions/7577052/bash-empty-array-expansion-with-set-u
-            libs=( $(otool -L "${pkglib}"/*.dylib "${LIBADD[@]+${LIBADD[@]}}" "${binary}" 2>/dev/null | grep -F compatibility | cut -d\( -f1 | grep -e "${LOCAL}"'\|'"${HOMEBREW}"'\|'"${MACPORTS}"'\|'"${SDK_HOME}" | sort | uniq) )
+            libs=( $(otool -L "${pkglib}"/*.dylib "${binary}" 2>/dev/null | grep -F compatibility | cut -d\( -f1 | grep -e "${LOCAL}"'\|'"${HOMEBREW}"'\|'"${MACPORTS}"'\|'"${SDK_HOME}" | sort | uniq) )
             if [ -n "${libs[*]-}" ]; then
                 # cp option '-n': do not overwrite any existing file (mainly for pyside and shiboken, which were copied before)
                 cp -n "${libs[@]}" "${pkglib}" || true
@@ -932,7 +898,7 @@ for bin in "${natronbins[@]}" "${otherbins[@]}"; do
                 changes=( ${changes[@]+"${changes[@]}"} -change "$l" "@rpath/$(basename "$l")" )
             done
             if [ -n "${changes[*]-}" ]; then
-                for f in  "${pkglib}"/* "${LIBADD[@]+${LIBADD[@]}}" "${binary}"; do
+                for f in  "${pkglib}"/* "${binary}"; do
                     # avoid directories
                     if [ -f "$f" ]; then
                         chmod +w "$f"
@@ -1062,6 +1028,18 @@ done
 
 # every bundled library has a licence entry (#2228)
 "$CWD"/check-licenses.sh "$TMP_PATH/Natron" "${package}/Contents/Frameworks" "${package}/Contents/Plugins/OFX/Natron/"*.ofx.bundle/Contents/Libraries
+# The corresponding source of the package (#2366): no LGPL library linked statically (checked
+# before the binaries are stripped below; the plug-ins' strip above is for Universal i386
+# builds only), then SOURCES.txt (where the source is, on SourceForge) and the manifest of every source, which the
+# maintainer's "tools/license/source-archive.sh stage" reads to upload the sources
+"$LICENSE_TOOLS"/check-static-lgpl.sh "${package}"
+source_archive_git=()
+for d in "$TMP_PATH"/openfx-io "$TMP_PATH"/openfx-misc "$TMP_PATH"/openfx-arena "$TMP_PATH"/openfx-gmic; do
+    if [ -d "$d/.git" ]; then source_archive_git+=(-g "$d"); fi
+done
+env NATRON_VERSION="${NATRON_VERSION_STRING:-}" "$LICENSE_TOOLS"/source-archive.sh collect -p macos -a "$(uname -m)" -n "$TMP_PATH/Natron" \
+    -o "${package}/Contents/Resources/sources" -s "${package}/Contents/Resources/SOURCES.txt" ${source_archive_git[@]+"${source_archive_git[@]}"} \
+    "${package}/Contents"
 # GPL packages: the bundled LibRaw has both GPL demosaic packs (AMaZE included), as the licence
 # notices say
 if [ "${NATRON_LICENSE:-}" = "GPL" ]; then
@@ -1069,7 +1047,6 @@ if [ "${NATRON_LICENSE:-}" = "GPL" ]; then
 fi
 
 # and now, obfuscate all the default paths in dynamic libraries
-# and ImageMagick modules and config files
 
 find "${pkglib}" -type f -exec ${GSED} -e "s@${MACPORTS}@${MACPORTSRAND}@g" -e "s@$HOMEBREW@${HOMEBREWRAND}@g" -e "s@${LOCAL}@${LOCALRAND}@g" -e "s@${SDK_HOME}@${SDKRAND}@g" --in-place {} \;
 
@@ -1127,14 +1104,13 @@ if [ -x "${NATRON_PYTHON}" ]; then
     #"${CODESIGN}" "${CODE_SIGN_OPTS[@]}" "${package}/Contents/Frameworks/Python.framework" "${DYNLOAD}/"*.so
     echo "*** Installing pip"
     pushd "${PYDIR}/../.."
-    # pip and the Python packages that Natron ships, at the versions of common.sh (GET_PIP_COMMIT)
-    fetch_get_pip
+    # pip and the Python packages that Natron ships (qtpy, and other useful ones), at the versions
+    # and with the sha256 of sdk-common.sh and common.sh, installed by the SDK's Python into the
+    # bundle's site-packages
     PYTHON_PATH="$SDK_HOME/lib/python${PYVER}"
-    #"${CODESIGN}" "${CODE_SIGN_OPTS[@]}" get-pip.py
-    "${PY_EXE}" get-pip.py "$GET_PIP_PIP" "${GET_PIP_SETUPTOOLS[@]}" --target "${PYDIR}/site-packages"
-    rm get-pip.py
-    # qtpy, and other useful Python packages
-    "${PY_EXE}" -m pip install "${BUNDLED_PYTHON_PACKAGES[@]}" "$BUNDLED_PYTHON_PSUTIL" --upgrade --target "${PYDIR}/site-packages"
+    bundle_python_packages "${PY_EXE}" --upgrade --target "${PYDIR}/site-packages" -- \
+        "${PYTHON_SETUPTOOLS_REQUIREMENTS[@]}" "$PYTHON_PACKAGING_REQUIREMENT" \
+        "${BUNDLED_PYTHON_REQUIREMENTS[@]}" "$BUNDLED_PYTHON_PSUTIL"
     # Run extra user provided pip install scripts
     if [ -f "${EXTRA_PYTHON_MODULES_SCRIPT:-}" ]; then
         "${PY_EXE}" "$EXTRA_PYTHON_MODULES_SCRIPT" || true
@@ -1305,8 +1281,13 @@ oiiotool -i "${DMG_BACK}" --powc 0.3 -o "${DMG_BACK_TMP}"
 
 # window size follows the background image; icon layout unchanged
 # (104px icons, app at (120,180), Applications alias at (400,180))
-dmg_width=$(identify -format '%w' "${DMG_BACK}")
-dmg_height=$(identify -format '%h' "${DMG_BACK}")
+# (sips is part of macOS)
+dmg_width=$(sips -g pixelWidth "${DMG_BACK}" | awk '/pixelWidth:/ {print $2}')
+dmg_height=$(sips -g pixelHeight "${DMG_BACK}" | awk '/pixelHeight:/ {print $2}')
+if [ -z "${dmg_width}" ] || [ -z "${dmg_height}" ]; then
+    echo "Error: cannot read the size of the DMG background ${DMG_BACK}" >&2
+    exit 1
+fi
 
 cat > dmgbuild_settings.py <<EOT
 import os.path

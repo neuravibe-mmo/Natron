@@ -129,11 +129,15 @@ these parameters:
     rotations with a non-uniform scale. On those, with the Cubic filter, it
     is about 2 to 6 times slower than Exact, and about as fast as Exact with
     Keys; on scales alone it is a little faster than Exact.
+  - **Rows** filters along the rows of the output, then across them: a
+    rotated or skewed image stays sharper than with Exact or Feline. Unlike
+    them, it changes the image even where it is not scaled down.
 
   Reformat has only **Off** and **Exact**: it scales, translates, flips and
   rotates by quarter turns, and Exact is exact for those. Downscale
-  Filtering is Off in draft renders and does not change the Impulse and Box
-  filters. The Tracker (for the transform it applies or exports) and the
+  Filtering is Off in draft renders. Off, Exact and Feline do not change the
+  Impulse and Box filters; with Rows, Impulse takes the nearest pixel along
+  the output row. The Tracker (for the transform it applies or exports) and the
   Clone and Reveal strokes of RotoPaint have it too.
 - **Motion Blur** and **Shutter**: the motion blur quality and the shutter
   duration, when the transform is animated.
@@ -156,6 +160,13 @@ Every node has a **Node** tab with these parameters:
   disabled outside of it.
 - Python callbacks (**After param changed callback**, **After input changed
   callback**, ...): see the Developers Guide.
+- **GPU Rendering** (only for plug-ins that can render on the GPU): **Enabled**,
+  **Disabled**, or **Disabled if background** (not when rendering with
+  NatronRenderer). Below it, one checkbox per GPU API the plug-in supports
+  (**Metal**, **CUDA**, **OpenCL**, **OpenGL**), all checked by default:
+  uncheck one to keep this node off that API. The node uses the first of
+  them, in that order, that is also enabled in the project settings and in
+  **Preferences > GPU Rendering**; otherwise the next one, or the CPU.
 
 The **Info** tab shows information about the inputs and the output of the
 node: format, region of definition, frame range, layers, premultiplication.

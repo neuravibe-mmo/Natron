@@ -1,6 +1,7 @@
 # Helpers shared by the GUI tests (Natron --test test_*.py); see Documentation/source/devel/guitesting.rst.
 # The test script directory is on sys.path, so a test does "from natrontest import *".
 import ctypes
+import gc
 import importlib
 import os
 import sys
@@ -43,15 +44,77 @@ def qt_modules():
     return tuple(importlib.import_module(pyside + "." + name) for name in ("QtCore", "QtGui", "QtWidgets"))
 
 
-def test_plugin_counter(name):
-    """A counter of the test plug-in (see Tests/OfxTestPlugin/NatronTestPlugin.cpp), e.g. "Generator.render"."""
+def _widgets_only(widgets):
+    """The elements of widgets (a list from QApplication) that are QWidget wrappers.
+
+    Shiboken finds the wrapper of a C++ object by its address. The wrapper of an object that is not a QObject (e.g. a
+    QTreeWidgetItem of the dope sheet) stays registered after C++ deletes the object, while Python still references
+    it, and a widget made later at that address comes back as that wrapper, which has no metaObject(). gc.collect()
+    first frees the wrappers that only a reference cycle keeps (e.g. a recursive nested function); a widget whose
+    address still matches a stale wrapper is missing from the list.
+    """
+    QtWidgets = qt_modules()[2]
+    return [w for w in widgets if isinstance(w, QtWidgets.QWidget)]
+
+
+def all_widgets():
+    """QApplication.allWidgets(), without the stale wrappers of other objects (see _widgets_only())."""
+    gc.collect()
+    return _widgets_only(qt_modules()[2].QApplication.allWidgets())
+
+
+def top_level_widgets():
+    """QApplication.topLevelWidgets(), without the stale wrappers of other objects (see _widgets_only())."""
+    gc.collect()
+    return _widgets_only(qt_modules()[2].QApplication.topLevelWidgets())
+
+
+def tree_rows(view):
+    """The (text, QModelIndex) pairs of the rows of view, a QTreeView.
+
+    Every row at any depth, not in the view's order. Read through the model, with no QTreeWidgetItem wrapper (see
+    the GUI testing guide); use an index before the rows change.
+    """
+    model = view.model()
+    rows = []
+    parents = [qt_modules()[0].QModelIndex()]  # the root
+    while parents:
+        parent = parents.pop()
+        for row in range(model.rowCount(parent)):
+            index = model.index(row, 0, parent)
+            rows.append((index.data(), index))
+            parents.append(index)
+    return rows
+
+
+def tree_children(index):
+    """The texts of the rows under the row at index (a QModelIndex from tree_rows())."""
+    model = index.model()
+    return [model.index(row, 0, index).data() for row in range(model.rowCount(index))]
+
+
+def _test_plugin_library():
+    """The test plug-in library that Natron loaded (same counters); skips the test if it is not known."""
     path = os.environ.get("NATRON_TESTS_OFX_PLUGIN_BINARY")
     if not path or not os.path.exists(path):
         NatronGuiTest.skip("NATRON_TESTS_OFX_PLUGIN_BINARY is not set")
-    lib = ctypes.CDLL(path)  # the library that Natron loaded: same counters
+    return ctypes.CDLL(path)
+
+
+def test_plugin_counter(name):
+    """A counter of the test plug-in (see Tests/OfxTestPlugin/NatronTestPlugin.cpp), e.g. "Generator.render"."""
+    lib = _test_plugin_library()
     lib.NatronTestPluginGetCounter.restype = ctypes.c_int
     lib.NatronTestPluginGetCounter.argtypes = [ctypes.c_char_p]
     return lib.NatronTestPluginGetCounter(name.encode("utf-8"))
+
+
+def set_test_plugin_counter(name, value):
+    """Sets a counter of the test plug-in (see test_plugin_counter()), e.g. to 0 before counting."""
+    lib = _test_plugin_library()
+    lib.NatronTestPluginSetCounter.restype = None
+    lib.NatronTestPluginSetCounter.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.NatronTestPluginSetCounter(name.encode("utf-8"), value)
 
 
 def wait_idle(timeout=30.0):
@@ -80,8 +143,8 @@ def open_settings_panel(node):
 
 def close_settings_panel(node):
     """Closes the settings panel of node, as its close button does."""
-    QtCore, QtWidgets = qt_modules()[0], qt_modules()[2]
-    panels = [w for w in QtWidgets.QApplication.allWidgets() if w.objectName() == node.getScriptName()
+    QtCore = qt_modules()[0]
+    panels = [w for w in all_widgets() if w.objectName() == node.getScriptName()
               and w.metaObject().className().endswith("NodeSettingsPanel")]
     check(len(panels) == 1, "%d settings panels named %s" % (len(panels), node.getScriptName()))
     check(QtCore.QMetaObject.invokeMethod(panels[0], "closePanel"), "closePanel() failed")
@@ -121,8 +184,7 @@ def pane_widgets():
 
     GuiApp.getTabWidget(name) gives the pane of an open one (name: its objectName()).
     """
-    QtWidgets = qt_modules()[2]
-    return [w for w in QtWidgets.QApplication.allWidgets() if w.metaObject().className() == "Natron::TabWidget"]
+    return [w for w in all_widgets() if w.metaObject().className() == "Natron::TabWidget"]
 
 
 def fit_viewer(name="Viewer1"):
@@ -144,6 +206,27 @@ def roto_items(context):
     getChildren() gives ItemBase objects.
     """
     return [context.getItemByName(i.getScriptName()) for i in context.getBaseLayer().getChildren()]
+
+
+def roto_tool():
+    """The label of the current Roto/RotoPaint tool (e.g. "Ellipse Tool"): the action of the viewer's tool button
+    that is down, or None."""
+    for w in all_widgets():
+        if w.metaObject().className() == "Natron::ViewerToolButton" and w.isVisible() and w.isDown():
+            return w.defaultAction().text()
+    return None
+
+
+def select_roto_tool(key, label, viewer="Viewer1"):
+    """Presses the key of a tool button of the Roto/RotoPaint viewer toolbar (e.g. V for the shape tools) until
+    the tool labelled label is the current one (a key goes to the last tool used of its button, then to the next
+    one)."""
+    for _ in range(8):
+        if roto_tool() == label:
+            return
+        NatronGuiTest.sendKey(viewer, key)
+        wait_idle()
+    check(roto_tool() == label, "%s does not select the %s: %r" % (key, label, roto_tool()))
 
 
 def srgb8(linear):
@@ -261,8 +344,7 @@ def find_widgets(predicate):
     With PySide, deleting the Python wrapper of a widget can invalidate the wrappers of its children ("Internal
     C++ object already deleted", although the widget exists): the wrappers made here are kept until Natron exits.
     """
-    QtWidgets = qt_modules()[2]
-    widgets = QtWidgets.QApplication.allWidgets()
+    widgets = all_widgets()
     _kept_wrappers.append(widgets)
     return [w for w in widgets if alive(w) and predicate(w)]
 
@@ -365,8 +447,7 @@ def undo_action_text():
 def find_widget(name):
     """The widget with that objectName, the visible one first (as the targets of NatronGuiTest), e.g. a control of
     the viewer (see "Widget names" in Documentation/source/devel/python-gui.rst)."""
-    QtWidgets = qt_modules()[2]
-    found = [w for w in QtWidgets.QApplication.allWidgets() if w.objectName() == name]
+    found = [w for w in all_widgets() if w.objectName() == name]
     check(found, "no widget named %s" % name)
     visible = [w for w in found if w.isVisible()]
     return (visible or found)[0]
